@@ -5,6 +5,11 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import java.util.List;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
@@ -189,13 +194,86 @@ public final class WakeService extends Service implements RecognitionListener {
             }
             JSONObject response = new JSONObject(body.toString());
             String reply = response.optString("reply", "受け付けました");
-            if (reply.length() > 180) reply = reply.substring(0, 180) + "…";
-            showResult("JARVIS: " + command, reply, response.optString("url", null));
+            String mediaAction = response.optString("media_action", "");
+            if (!mediaAction.isEmpty()) {
+                // Never fake success: transport controls only request a change in the app.
+                String result = controlYoutubeMedia(mediaAction);
+                showResult("JARVIS 音楽操作", result, null);
+                sayAndReturnToListening(result);
+            } else {
+                if (reply.length() > 180) reply = reply.substring(0, 180) + "…";
+                showResult("JARVIS: " + command, reply, response.optString("url", null));
+                if ("app_search".equals(response.optString("mode", ""))) {
+                    sayAndReturnToListening("検索候補を通知に用意しました。曲を選んでください。");
+                }
+            }
             updateStatus("待機中：「ジャービス」で呼んでください");
         } catch (Exception ex) {
             showResult("ジャービスに接続できません", "Termuxのサーバーを確認してください: " + ex.getMessage(), null);
             updateStatus("待機中（接続エラーあり）");
         } finally { if (con != null) con.disconnect(); }
+    }
+
+    /** Notification access is user-granted; we only inspect YouTube's media sessions.
+     *  No notification body is read or stored by the listener.
+     */
+    private String controlYoutubeMedia(String action) {
+        if (!("play".equals(action) || "pause".equals(action) || "next".equals(action)))
+            return "その再生操作には対応していません。";
+        try {
+            MediaSessionManager manager = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+            List<MediaController> sessions = manager.getActiveSessions(
+                    new ComponentName(this, MediaAccessListener.class));
+            MediaController chosen = null;
+            int highest = -1;
+            for (MediaController c : sessions) {
+                String pkg = c.getPackageName();
+                if (!("com.google.android.youtube".equals(pkg)
+                        || "com.google.android.apps.youtube.music".equals(pkg))) continue;
+                PlaybackState st = c.getPlaybackState();
+                int score = (st != null && st.getState() == PlaybackState.STATE_PLAYING) ? 3 :
+                        (st != null && st.getState() == PlaybackState.STATE_PAUSED) ? 2 : 1;
+                if (score > highest) { highest = score; chosen = c; }
+            }
+            if (chosen == null)
+                return "操作できるYouTubeの再生が見つかりません。先に曲を再生してください。";
+            PlaybackState state = chosen.getPlaybackState();
+            long available = state == null ? 0 : state.getActions();
+            MediaController.TransportControls controls = chosen.getTransportControls();
+            if ("pause".equals(action)) {
+                if ((available & (PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE)) == 0)
+                    return "現在のYouTube再生は一時停止操作に対応していません。";
+                controls.pause();
+                return "YouTubeに一時停止を依頼しました。";
+            }
+            if ("play".equals(action)) {
+                if ((available & (PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PLAY_PAUSE)) == 0)
+                    return "現在のYouTube再生は再開操作に対応していません。";
+                controls.play();
+                return "YouTubeに再生再開を依頼しました。";
+            }
+            if ((available & PlaybackState.ACTION_SKIP_TO_NEXT) == 0)
+                return "現在のYouTube再生は次の曲への移動に対応していません。";
+            controls.skipToNext();
+            return "YouTubeに次の曲への移動を依頼しました。";
+        } catch (SecurityException ex) {
+            return "音楽操作には通知へのアクセス許可が必要です。JARVIS Wakeの設定から許可してください。";
+        } catch (RuntimeException ex) {
+            return "音楽操作を実行できませんでした。YouTubeの再生状態と通知設定を確認してください。";
+        }
+    }
+
+    private void sayAndReturnToListening(String text) {
+        main.post(() -> {
+            if (!active || speaker == null) return;
+            SpeechService current = speech;
+            if (current != null) current.setPause(true);
+            speaker.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis-music-response");
+            long pauseMs = Math.min(6500L, Math.max(2200L, text.length() * 125L));
+            main.postDelayed(() -> {
+                if (active && speech != null) speech.setPause(false);
+            }, pauseMs);
+        });
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
